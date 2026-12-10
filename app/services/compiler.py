@@ -620,14 +620,14 @@ def _parse_leaf(clause: str) -> dict[str, Any] | None:
             return {"fact": fact, "op": Operator.LT.value, "value": val}
         return None
 
-    # eq
-    m_eq = re.fullmatch(r"(.+?)\s+(?:equals|is\s+equal\s+to|is)\s+(.+)", s, re.IGNORECASE)
-    if m_eq:
-        fact = _map_fact_phrase(m_eq.group(1))
-        ok, val = _parse_typed_value(m_eq.group(2))
-        if fact and ok and val is not None:
-            return {"fact": fact, "op": Operator.EQ.value, "value": val}
-        return None
+    # eq: check explicit 'equals'/'is equal to' before 'is' so facts containing 'is'
+    # (e.g. "whether the payee is confirmed fraud") do not split prematurely.
+    for sep_pat in (r"\s+(?:equals|is\s+equal\s+to)\s+", r"\s+is\s+"):
+        for m_sep in re.finditer(sep_pat, s, re.IGNORECASE):
+            fact = _map_fact_phrase(s[: m_sep.start()])
+            ok, val = _parse_typed_value(s[m_sep.end() :])
+            if fact and ok and val is not None:
+                return {"fact": fact, "op": Operator.EQ.value, "value": val}
 
     return None
 
