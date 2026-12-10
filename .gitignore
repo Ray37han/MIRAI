@@ -1,5 +1,6 @@
 Essentials/
 SESSION_LOG.md
+scripts/
 .env
 .venv/
 __pycache__/
