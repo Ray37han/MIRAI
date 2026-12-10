@@ -1342,13 +1342,13 @@ Allowed operators (ONLY these 10):
 - is_missing: true if missing or null (set "value": true)
 Allowed reasons:
 ACCOUNT_TAKEOVER, MULE_ACTIVITY, SOCIAL_ENGINEERING_SCAM, CARD_TESTING, DORMANT_REACTIVATION, NONE
-Enums (plain-word §1.7 mappings — follow strictly):
+Enums (ALWAYS emit exact UPPERCASE strings below):
 - event.type: LOGIN, DEVICE_CHANGE, SIM_SWAP, PASSWORD_RESET, BENEFICIARY_ADD, TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY, SALARY_CREDIT, REMITTANCE_IN, ANALYST_VERDICT
 - event.rail: NPSB, BEFTN, RTGS, INTERNAL
-- event.entry_mode: ONLINE ("online"), POS ("point of sale"/"POS")
+- event.entry_mode: ONLINE, POS
 - event.verdict: FRAUD, LEGIT
-- event.customer.segment: STUDENT ("student"), SALARIED ("salaried"), BUSINESS ("business"), ELDERLY ("elderly"/"elderly customer" — NEVER map "elderly" to age_band), EXPAT_FAMILY ("expat family"), GENERAL ("general")
-- event.customer.age_band: 18-25 ("aged 18 to 25"), 26-35 ("aged 26 to 35"), 36-45 ("aged 36 to 45"), 46-59 ("aged 46 to 59"), 60+ ("aged 60 or more")
+- event.customer.segment: STUDENT, SALARIED, BUSINESS, ELDERLY, EXPAT_FAMILY, GENERAL (plain words like "the customer is elderly" -> event.customer.segment == "ELDERLY", NEVER age_band)
+- event.customer.age_band: 18-25, 26-35, 36-45, 46-59, 60+ (only for explicit age phrases like "aged 60 or more")
 Grouping rules:
 - "it is not the case that A, and B" -> {"all": [{"not": A}, B]} (only negate whole group if explicitly "it is not the case that both A and B" / "all of these")
 - "either A or B, and C" -> {"all": [{"any": [A, B]}, C]}
@@ -1493,20 +1493,21 @@ async def _call_groq(
 ) -> tuple[dict[str, Any], str, str, bool, bool]:
     if not settings.groq_api_key:
         raise CompilationError("GROQ_API_KEY not configured")
+    req_timeout = settings.llm_timeout_seconds if timeout is None else timeout
     resp = await client.post(
         "https://api.groq.com/openai/v1/chat/completions",
         headers={"Authorization": f"Bearer {settings.groq_api_key}"},
         json={
             "model": "openai/gpt-oss-20b",
             "temperature": 0,
-            "reasoning_effort": "low",
+            "reasoning_effort": "medium",
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": _SYSTEM_PROMPT},
                 {"role": "user", "content": text},
             ],
         },
-        timeout=settings.llm_timeout_seconds if timeout is None else timeout,
+        timeout=req_timeout,
     )
     resp.raise_for_status()
     body = resp.json()
@@ -1601,17 +1602,21 @@ async def _llm_compile_rule(
 
     async def _attempt() -> tuple[dict[str, Any], str, str, bool, bool]:
         nonlocal unknown_fallback
+        groq_rate_limited = False
         rem = max(0.01, deadline - loop.time())
-        groq_timeout = min(settings.llm_timeout_seconds, 2.5, rem)
+        groq_timeout = min(settings.llm_timeout_seconds, 3.5, rem)
         try:
             return await _call_groq(text, http_client, timeout=groq_timeout)
         except UnknownFactCompilationError as groq_unk:
             unknown_fallback = groq_unk.normalized_payload
             logger.warning(f"Groq emitted unknown fact, checking Gemini for strict match: {groq_unk}")
+        except httpx.HTTPStatusError as groq_http_exc:
+            groq_rate_limited = groq_http_exc.response.status_code == 429
+            logger.warning(f"Groq rule compilation failed, trying Gemini: {groq_http_exc}")
         except Exception as groq_exc:
             logger.warning(f"Groq rule compilation failed, trying Gemini: {groq_exc}")
         rem = max(0.01, deadline - loop.time())
-        gem_primary_timeout = min(settings.llm_timeout_seconds, 2.2, rem)
+        gem_primary_timeout = min(settings.llm_timeout_seconds, 1.8, rem)
         try:
             return await _call_gemini(
                 text,
@@ -1626,6 +1631,16 @@ async def _llm_compile_rule(
         except Exception as gem_exc:
             if unknown_fallback is not None:
                 return unknown_fallback
+            rem = deadline - loop.time()
+            if groq_rate_limited and rem > 0.6:
+                await asyncio.sleep(0.35)
+                rem2 = max(0.2, deadline - loop.time())
+                try:
+                    return await _call_groq(text, http_client, timeout=rem2)
+                except UnknownFactCompilationError as retry_unk:
+                    return retry_unk.normalized_payload
+                except Exception:
+                    pass
             logger.warning(f"Gemini rule compilation failed: {gem_exc}")
             raise CompilationError("Both Groq and Gemini compilation failed") from gem_exc
 
@@ -1640,6 +1655,7 @@ async def _llm_compile_rule(
 async def _compile_single_rule(
     raw_rule: dict[str, Any],
     http_client: httpx.AsyncClient | None,
+    llm_sem: asyncio.Semaphore | None = None,
 ) -> CompiledRule:
     if "when" in raw_rule and "then" in raw_rule:
         then = raw_rule["then"]
@@ -1692,11 +1708,17 @@ async def _compile_single_rule(
             stop=stop,
         )
 
-    if http_client is not None:
-        result = await _llm_compile_rule(text, http_client)
-    else:
+    async def _run_llm() -> tuple[dict[str, Any], str, str, bool, bool]:
+        if http_client is not None:
+            return await _llm_compile_rule(text, http_client)
         async with httpx.AsyncClient(timeout=settings.llm_timeout_seconds) as temp_client:
-            result = await _llm_compile_rule(text, temp_client)
+            return await _llm_compile_rule(text, temp_client)
+
+    if llm_sem is not None:
+        async with llm_sem:
+            result = await _run_llm()
+    else:
+        result = await _run_llm()
 
     _cache_put(cache_key, result)
     when, decision, reason, freeze, stop = result
@@ -1721,9 +1743,10 @@ async def compile_ruleset(
     raw_rules = raw_ruleset.get("rules", [])
 
     if raw_rules:
+        llm_sem = asyncio.Semaphore(2)
         compiled_rules = list(
             await asyncio.gather(
-                *(_compile_single_rule(r, http_client) for r in raw_rules)
+                *(_compile_single_rule(r, http_client, llm_sem=llm_sem) for r in raw_rules)
             )
         )
     else:

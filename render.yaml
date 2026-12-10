@@ -16,6 +16,6 @@ services:
       - key: GAP_TIMEOUT_MS
         value: "1500"
       - key: LLM_TIMEOUT_SECONDS
-        value: "3.0"
+        value: "3.5"
       - key: LOG_LEVEL
         value: "INFO"

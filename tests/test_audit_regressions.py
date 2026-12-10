@@ -301,7 +301,7 @@ async def test_system_prompt_completeness_gemini_fallback_and_openapi(
     for kw in _VALID_EVENT_FIELDS | _VALID_BUILTIN_FACTS | _VALID_FEATURES:
         assert kw in _SYSTEM_PROMPT
     assert "EXC" in _SYSTEM_PROMPT and "INC" in _SYSTEM_PROMPT
-    assert 'NEVER map "elderly" to age_band' in _SYSTEM_PROMPT
+    assert "NEVER age_band" in _SYSTEM_PROMPT
 
     # Verify Swagger OpenAPI requestBody schema on POST /decide
     openapi = app.openapi()
@@ -373,7 +373,7 @@ async def test_system_prompt_completeness_gemini_fallback_and_openapi(
     assert len(recorded_requests) == 3
     assert recorded_requests[0][0] == "/openai/v1/chat/completions"
     assert recorded_requests[0][1]["model"] == "openai/gpt-oss-20b"
-    assert recorded_requests[0][1]["reasoning_effort"] == "low"
+    assert recorded_requests[0][1]["reasoning_effort"] == "medium"
 
     gem1_path, gem1_body = recorded_requests[1]
     assert gem1_path == "/v1beta/models/gemini-4-hydrogen:generateContent"
