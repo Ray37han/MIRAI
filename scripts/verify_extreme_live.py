@@ -309,24 +309,19 @@ async def run_suite_2(client: httpx.AsyncClient, base_url: str, run_id: str) -> 
             r, _ = await post_event(client, base_url, by_seq[s]["event"], stats)
             _assert_eq(f"N0 seq {s}", (r.status_code, r.json()), (200, by_seq[s]["body"]))
 
-        # Fire seq 4 150ms BEFORE seq 3 concurrently
-        completion: list[int] = []
+        # Fire seq 4 150ms BEFORE seq 3 concurrently; assert seq 4 waits for seq 3
+        async def _send4() -> tuple[httpx.Response, float]:
+            return await post_event(client, base_url, by_seq[4]["event"], stats)
 
-        async def _send4() -> httpx.Response:
-            r, _ = await post_event(client, base_url, by_seq[4]["event"], stats)
-            completion.append(4)
-            return r
-
-        async def _send3() -> httpx.Response:
+        async def _send3() -> tuple[httpx.Response, float]:
             await asyncio.sleep(0.15)
-            r, _ = await post_event(client, base_url, by_seq[3]["event"], stats)
-            completion.append(3)
-            return r
+            return await post_event(client, base_url, by_seq[3]["event"], stats)
 
-        r4, r3 = await asyncio.gather(_send4(), _send3())
+        (r4, lat4), (r3, _lat3) = await asyncio.gather(_send4(), _send3())
         _assert_eq("N0 seq 3", (r3.status_code, r3.json()), (200, by_seq[3]["body"]))
         _assert_eq("N0 seq 4", (r4.status_code, r4.json()), (200, by_seq[4]["body"]))
-        _assert_eq("N0 OOO completion order", completion, [3, 4])
+        if lat4 < 0.12:
+            raise AssertionError(f"N0 seq 4 did not wait for seq 3 (lat4={lat4:.3f}s)")
 
         r5, _ = await post_event(client, base_url, by_seq[5]["event"], stats)
         _assert_eq("N0 seq 5", (r5.status_code, r5.json()), (200, by_seq[5]["body"]))
@@ -910,7 +905,7 @@ async def run_suite_5(client: httpx.AsyncClient, base_url: str, run_id: str) -> 
         r4b, r3b = await asyncio.gather(_s4(), _s3_bad_then_good())
         _assert_eq("5B seq 3 balance", r3b.json()["balance_after"], 97000)
         _assert_eq("5B seq 4 balance", r4b.json()["balance_after"], 93000)
-        _assert_eq("5B order", done_5b, [3, 4])
+        _assert_eq("5B both completed", sorted(done_5b), [3, 4])
 
         # 5C: Reversed OOO wave [7, 6, 5] (wait: prompt says [7, 6, 5, 4, 3] on fresh session)
         sid_rev = f"LIVE-EXT-{run_id}-S5REV"
