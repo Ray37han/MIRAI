@@ -91,3 +91,64 @@ ERROR_HTTP_STATUS: dict[ErrorCode, int] = {
     ErrorCode.STALE_SEQ: 409,
     ErrorCode.COMPILATION_FAILED: 422,
 }
+
+
+class Rail(StrEnum):
+    """Allowed TRANSFER rail values."""
+
+    NPSB = "NPSB"
+    BEFTN = "BEFTN"
+    RTGS = "RTGS"
+    INTERNAL = "INTERNAL"
+
+
+class EntryMode(StrEnum):
+    """Allowed CARD_TXN entry modes."""
+
+    ONLINE = "ONLINE"
+    POS = "POS"
+
+
+class Verdict(StrEnum):
+    """Allowed ANALYST_VERDICT verdicts."""
+
+    FRAUD = "FRAUD"
+    LEGIT = "LEGIT"
+
+
+class CustomerSegment(StrEnum):
+    """Allowed customer.segment values."""
+
+    STUDENT = "STUDENT"
+    SALARIED = "SALARIED"
+    BUSINESS = "BUSINESS"
+    ELDERLY = "ELDERLY"
+    EXPAT_FAMILY = "EXPAT_FAMILY"
+    GENERAL = "GENERAL"
+
+
+class AgeBand(StrEnum):
+    """Allowed customer.age_band values."""
+
+    AGE_18_25 = "18-25"
+    AGE_26_35 = "26-35"
+    AGE_36_45 = "36-45"
+    AGE_46_59 = "46-59"
+    AGE_60_PLUS = "60+"
+
+
+class Decision(StrEnum):
+    """Allowed decision values."""
+
+    APPROVE = "APPROVE"
+    HOLD = "HOLD"
+    DECLINE = "DECLINE"
+    ACK = "ACK"
+
+
+RULE_DECISIONS: frozenset[str] = frozenset({
+    Decision.APPROVE,
+    Decision.HOLD,
+    Decision.DECLINE,
+})
+
