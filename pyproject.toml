@@ -1,0 +1,22 @@
+[project]
+name = "night-watch"
+version = "0.1.0"
+description = "Night Watch real-time fraud rule engine"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi[standard-no-fastapi-cloud-cli]",
+    "orjson",
+    "pydantic-settings",
+    "httpx",
+    "tzdata",
+]
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "pytest-asyncio",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+pythonpath = ["."]
