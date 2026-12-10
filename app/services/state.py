@@ -11,8 +11,11 @@ from app.schemas.constants import ErrorCode
 
 
 def canonical_payload_hash(payload: dict[str, Any]) -> str:
-    """Compute canonical JSON SHA-256 hash for idempotency checks."""
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    """Compute canonical JSON SHA-256 hash for idempotency checks (excluding received_at)."""
+    canonical_payload = {k: v for k, v in payload.items() if k != "received_at"}
+    canonical = json.dumps(
+        canonical_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 

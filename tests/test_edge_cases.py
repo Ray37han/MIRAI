@@ -574,3 +574,126 @@ async def test_analyst_verdict_edge_cases_hold_capacity_internal_and_frozen_mone
         assert r12.json()["decision"] == "DECLINE"
         assert r12.json()["reason_codes"] == ["ACCOUNT_FROZEN"]
         assert r12.json()["balance_after"] == 45000
+
+
+@pytest.mark.asyncio
+async def test_reason_codes_only_from_winning_decision_rules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "groq_api_key", "")
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+
+    rules = [
+        {
+            "id": "R-HOLD-1",
+            "priority": 10,
+            "enabled": True,
+            "text": "If the amount is 1000 Taka or more, then hold it for the analysts as an account takeover, and keep checking the rest.",
+        },
+        {
+            "id": "R-DEC-1",
+            "priority": 20,
+            "enabled": True,
+            "text": "If the amount is 1000 Taka or more, then decline it as mule activity, and keep checking the rest.",
+        },
+        {
+            "id": "R-DEC-2-DUP",
+            "priority": 25,
+            "enabled": True,
+            "text": "If the amount is 1000 Taka or more, then decline it as mule activity, and keep checking the rest.",
+        },
+        {
+            "id": "R-DEC-3",
+            "priority": 30,
+            "enabled": True,
+            "text": "If the amount is 1000 Taka or more, then decline it as card testing, and don't check any further rules.",
+        },
+    ]
+
+    async with _client() as client:
+        assert (await client.post("/decide", json=_session_start("S-WIN", rules=rules))).status_code == 200
+        r2 = await client.post("/decide", json=_transfer("S-WIN", 2, amount=2000))
+        b2 = r2.json()
+        assert b2["decision"] == "DECLINE"
+        assert b2["matched_rules"] == ["R-HOLD-1", "R-DEC-1", "R-DEC-2-DUP", "R-DEC-3"]
+        # Only DECLINE reasons appear (no ACCOUNT_TAKEOVER from HOLD, deduplicated MULE_ACTIVITY)
+        assert b2["reason_codes"] == ["MULE_ACTIVITY", "CARD_TESTING"]
+
+
+@pytest.mark.asyncio
+async def test_duplicate_ignores_received_at_but_detects_other_payload_diffs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "groq_api_key", "")
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+
+    async with _client() as client:
+        assert (await client.post("/decide", json=_session_start("S-RECV"))).status_code == 200
+
+        tx2 = _transfer("S-RECV", 2, amount=3000)
+        first = await client.post("/decide", json=tx2)
+        assert first.status_code == 200
+        assert first.json()["balance_after"] == 47000
+
+        # Failed RULES_UPDATE at seq 3 -> 422 cached
+        bad_ru = {
+            "session_id": "S-RECV",
+            "seq": 3,
+            "type": "RULES_UPDATE",
+            "ts": "2026-12-10T22:11:00+06:00",
+            "received_at": "2026-12-10T22:11:01+06:00",
+            "rules": {
+                "version": "R-BAD",
+                "default": {"decision": "DECLINE", "reason": "NONE"},
+                "rules": [
+                    {
+                        "id": "R-BAD",
+                        "priority": 10,
+                        "enabled": True,
+                        "text": "Uncompilable rule text.",
+                    }
+                ],
+            },
+        }
+        r3 = await client.post("/decide", json=bad_ru)
+        assert (r3.status_code, r3.json()) == (422, {"error": "COMPILATION_FAILED"})
+
+        # Valid RULES_UPDATE at seq 4 changing default to DECLINE
+        good_ru = {
+            "session_id": "S-RECV",
+            "seq": 4,
+            "type": "RULES_UPDATE",
+            "ts": "2026-12-10T22:12:00+06:00",
+            "received_at": "2026-12-10T22:12:00+06:00",
+            "rules": {
+                "version": "R-2",
+                "default": {"decision": "DECLINE", "reason": "NONE"},
+                "rules": [],
+            },
+        }
+        assert (await client.post("/decide", json=good_ru)).status_code == 200
+
+        # Duplicate seq 2 with DIFFERENT received_at -> exact cached 200 (no double debit)
+        tx2_diff_recv = {**tx2, "received_at": "2026-12-10T22:15:59+06:00"}
+        dup2 = await client.post("/decide", json=tx2_diff_recv)
+        assert dup2.status_code == 200
+        assert dup2.json() == first.json()
+
+        # Duplicate seq 3 (422) with DIFFERENT received_at -> exact cached 422
+        bad_ru_diff_recv = {**bad_ru, "received_at": "2026-12-10T22:19:00+06:00"}
+        dup3 = await client.post("/decide", json=bad_ru_diff_recv)
+        assert (dup3.status_code, dup3.json()) == (422, {"error": "COMPILATION_FAILED"})
+
+        # Invalid received_at still fails 400 INVALID_FIELD before duplicate check
+        tx2_bad_recv = {**tx2, "received_at": "not-a-ts"}
+        bad_ts_resp = await client.post("/decide", json=tx2_bad_recv)
+        assert (bad_ts_resp.status_code, bad_ts_resp.json()) == (400, {"error": "INVALID_FIELD"})
+
+        # Changing amount or ts -> 409 PAYLOAD_MISMATCH
+        tx2_diff_amt = {**tx2, "amount": 3001}
+        mis_amt = await client.post("/decide", json=tx2_diff_amt)
+        assert (mis_amt.status_code, mis_amt.json()) == (409, {"error": "PAYLOAD_MISMATCH"})
+
+        tx2_diff_ts = {**tx2, "ts": "2026-12-10T22:10:59+06:00"}
+        mis_ts = await client.post("/decide", json=tx2_diff_ts)
+        assert (mis_ts.status_code, mis_ts.json()) == (409, {"error": "PAYLOAD_MISMATCH"})

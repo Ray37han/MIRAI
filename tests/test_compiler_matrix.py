@@ -313,7 +313,7 @@ async def test_priority_id_tiebreak_stop_accumulation_and_freeze_semantics(
         b2 = r2.json()
         assert b2["decision"] == "DECLINE"
         assert b2["matched_rules"] == ["R-A", "R-B", "R-a"]
-        assert b2["reason_codes"] == ["MULE_ACTIVITY", "CARD_TESTING"]
+        assert b2["reason_codes"] == ["CARD_TESTING"]
         assert b2["actions"] == [{"type": "FREEZE", "account_id": "A-100"}]
 
         # Subsequent transfer blocked by freeze

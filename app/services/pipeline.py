@@ -201,28 +201,32 @@ async def process_event(
         referenced_facts = features.collect_required_facts(enabled_rules)
         facts = features.extract_facts(session, payload, referenced_facts)
 
+        matched_rule_objs: list[CompiledRule] = []
         matched_rules: list[str] = []
-        matched_reasons: list[str] = []
-        matched_decisions: list[str] = []
         freeze_triggered = False
 
         for rule in enabled_rules:
             if evaluator.evaluate_condition(rule.when, payload, facts):
+                matched_rule_objs.append(rule)
                 matched_rules.append(rule.id)
-                matched_decisions.append(rule.decision)
-                if rule.reason != "NONE" and rule.reason not in matched_reasons:
-                    matched_reasons.append(rule.reason)
                 if rule.decision == Decision.DECLINE.value and rule.freeze:
                     freeze_triggered = True
                 if rule.stop:
                     break
 
-        if not matched_rules:
+        if not matched_rule_objs:
             decision = session.default_decision["decision"]
             reason_codes = [session.default_decision["reason"]]
         else:
-            decision = max(matched_decisions, key=lambda d: _DECISION_SEVERITY.get(d, 0))
-            reason_codes = matched_reasons if matched_reasons else ["NONE"]
+            decision = max(
+                (r.decision for r in matched_rule_objs),
+                key=lambda d: _DECISION_SEVERITY.get(d, 0),
+            )
+            winning_reasons: list[str] = []
+            for r in matched_rule_objs:
+                if r.decision == decision and r.reason != "NONE" and r.reason not in winning_reasons:
+                    winning_reasons.append(r.reason)
+            reason_codes = winning_reasons if winning_reasons else ["NONE"]
 
         # Step 4: Dhaka clock-hour hold capacity
         if decision == Decision.HOLD.value:

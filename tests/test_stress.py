@@ -316,7 +316,7 @@ async def test_5_concurrent_isolated_sessions_chaos(
         )
         assert r9.json()["decision"] == "DECLINE"
         assert r9.json()["matched_rules"] == ["R-FAIL-HOLD", "R-FRAUD-PAYEE"]
-        assert r9.json()["reason_codes"] == ["ACCOUNT_TAKEOVER", "MULE_ACTIVITY"]
+        assert r9.json()["reason_codes"] == ["MULE_ACTIVITY"]
         assert r9.json()["facts"]["counterparty.confirmed_fraud"] is True
         assert r7_dup.json() == r7.json()
 

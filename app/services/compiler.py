@@ -1366,7 +1366,7 @@ KEYWORD TABLE:
 - f.small_card_10m: count CARD_TXN with amount <= 100, key card_id, 10m, EXC, 0 if none
 - f.tr_max_60m: max amount in TRANSFER, key account_id, 60m, EXC, null if none
 
-CRITICAL: Never invent facts or windows outside this keyword table. If a rule mentions a concept or window not listed here, use "unknown.<name>"."""
+CRITICAL: Never invent facts or windows outside this keyword table. If a rule mentions a concept or window not listed here, use "unknown.<name>". If the input text is unintelligible gibberish or lacks a valid outcome (approve/hold/decline), return {"error": "UNCOMPILABLE"}."""
 
 
 def _strip_markdown_fences(raw: str) -> str:
