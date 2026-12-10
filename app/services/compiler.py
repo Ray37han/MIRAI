@@ -174,7 +174,7 @@ _VALID_FEATURES: frozenset[str] = frozenset({
 })
 
 _VALID_FACTS: frozenset[str] = _VALID_EVENT_FIELDS | _VALID_BUILTIN_FACTS | _VALID_FEATURES
-_UNKNOWN_FACT_RE = re.compile(r"^unknown\.[a-z0-9_]+$")
+_UNKNOWN_FACT_RE = re.compile(r"^unknown\.[a-zA-Z0-9_.-]+$")
 
 _DIRECT_FACT_PHRASES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^(?:the\s+)?(?:event\.?)?amount$"), "event.amount"),
@@ -1366,7 +1366,7 @@ KEYWORD TABLE:
 - f.small_card_10m: count CARD_TXN with amount <= 100, key card_id, 10m, EXC, 0 if none
 - f.tr_max_60m: max amount in TRANSFER, key account_id, 60m, EXC, null if none
 
-CRITICAL: Never invent facts or windows outside this keyword table. If a rule mentions a concept or window not listed here, use "unknown.<name>". If the input text is unintelligible gibberish or lacks a valid outcome (approve/hold/decline), return {"error": "UNCOMPILABLE"}."""
+CRITICAL: Never invent facts or windows outside this keyword table. If a valid rule mentions a concept (e.g. a risk score, credit score) or window (e.g. 7 minutes) not listed here, you MUST still compile it using "unknown.<snake_case_name>" (e.g. "unknown.credit_bureau_risk_score", "unknown.out_count_7m") — NEVER return UNCOMPILABLE for unknown concepts or windows. Return {"error": "UNCOMPILABLE"} ONLY if the input text is unintelligible gibberish or lacks a valid decision (approve/hold/decline)."""
 
 
 def _strip_markdown_fences(raw: str) -> str:
@@ -1423,6 +1423,7 @@ async def _call_groq(
         json={
             "model": "openai/gpt-oss-20b",
             "temperature": 0,
+            "reasoning_effort": "low",
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": _SYSTEM_PROMPT},
@@ -1470,6 +1471,8 @@ async def _call_gemini(
     text: str,
     client: httpx.AsyncClient,
     timeout: float | None = None,
+    *,
+    deadline: float | None = None,
 ) -> tuple[dict[str, Any], str, str, bool, bool]:
     try:
         return await _call_gemini_model(
@@ -1481,12 +1484,16 @@ async def _call_gemini(
         )
     except Exception as primary_exc:
         logger.warning(f"Gemini primary (gemini-4-hydrogen) failed, retrying gemini-3.5-flash-lite: {primary_exc}")
+        fb_timeout = timeout
+        if deadline is not None:
+            rem = max(0.01, deadline - asyncio.get_running_loop().time())
+            fb_timeout = min(settings.llm_timeout_seconds, rem)
         return await _call_gemini_model(
             text,
             client,
             model="gemini-3.5-flash-lite",
             thinking_level="MINIMAL",
-            timeout=timeout,
+            timeout=fb_timeout,
         )
 
 
@@ -1500,13 +1507,20 @@ async def _llm_compile_rule(
 
     async def _attempt() -> tuple[dict[str, Any], str, str, bool, bool]:
         rem = max(0.01, deadline - loop.time())
+        groq_timeout = min(settings.llm_timeout_seconds, 2.5, rem)
         try:
-            return await _call_groq(text, http_client, timeout=min(settings.llm_timeout_seconds, rem))
+            return await _call_groq(text, http_client, timeout=groq_timeout)
         except Exception as groq_exc:
             logger.warning(f"Groq rule compilation failed, trying Gemini: {groq_exc}")
         rem = max(0.01, deadline - loop.time())
+        gem_primary_timeout = min(settings.llm_timeout_seconds, 2.2, rem)
         try:
-            return await _call_gemini(text, http_client, timeout=min(settings.llm_timeout_seconds, rem))
+            return await _call_gemini(
+                text,
+                http_client,
+                timeout=gem_primary_timeout,
+                deadline=deadline,
+            )
         except Exception as gem_exc:
             logger.warning(f"Gemini rule compilation failed: {gem_exc}")
             raise CompilationError("Both Groq and Gemini compilation failed") from gem_exc

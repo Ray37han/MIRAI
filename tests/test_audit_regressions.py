@@ -372,6 +372,7 @@ async def test_system_prompt_completeness_gemini_fallback_and_openapi(
     assert len(recorded_requests) == 3
     assert recorded_requests[0][0] == "/openai/v1/chat/completions"
     assert recorded_requests[0][1]["model"] == "openai/gpt-oss-20b"
+    assert recorded_requests[0][1]["reasoning_effort"] == "low"
 
     gem1_path, gem1_body = recorded_requests[1]
     assert gem1_path == "/v1beta/models/gemini-4-hydrogen:generateContent"
@@ -396,3 +397,15 @@ async def test_system_prompt_completeness_gemini_fallback_and_openapi(
         "f.out_new_sum_90m",
         "f.dev_big_60m",
     ]
+
+
+def test_unknown_dotted_fact_names_accepted() -> None:
+    when, dec, reason, freeze, stop = _parse_llm_json(
+        json.dumps({
+            "when": {"fact": "unknown.customer.credit_bureau_risk_score", "op": "gt", "value": 80},
+            "then": {"decision": "DECLINE", "reason": "MULE_ACTIVITY", "freeze": False},
+            "stop": True,
+        })
+    )
+    assert when == {"fact": "unknown.customer.credit_bureau_risk_score", "op": "gt", "value": 80}
+    assert (dec, reason, freeze, stop) == ("DECLINE", "MULE_ACTIVITY", False, True)
