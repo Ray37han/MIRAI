@@ -10,6 +10,8 @@ from fastapi.responses import ORJSONResponse
 from app.core.config import settings
 from app.core.logging import configure_logging
 from app.schemas.constants import EventType
+from app.services import compiler
+from app.services.compiler import CompilationError, CompiledRuleset
 from app.services.pipeline import process_event
 from app.services.state import SessionManager, SessionState
 from app.services.validation import (
@@ -78,12 +80,33 @@ async def decide(request: Request) -> ORJSONResponse:
             session_manager.get_or_create_session(payload)
 
         http_client: httpx.AsyncClient | None = getattr(request.app.state, "http_client", None)
+        precompiled: CompiledRuleset | CompilationError | None = None
+        if event_type in (EventType.SESSION_START, EventType.RULES_UPDATE):
+            should_precompile = existing is None or (
+                payload["seq"] not in existing.processed
+                and payload["seq"] >= existing.next_seq
+            )
+            if should_precompile:
+                raw_rules = (
+                    payload["config"]["rules"]
+                    if event_type == EventType.SESSION_START
+                    else payload["rules"]
+                )
+                try:
+                    precompiled = await compiler.compile_ruleset(raw_rules, http_client)
+                except CompilationError as exc:
+                    precompiled = exc
 
         async def _handler(
             session: SessionState,
             event_payload: dict[str, Any],
         ) -> tuple[int, dict[str, Any], bool]:
-            return await process_event(session, event_payload, http_client=http_client)
+            return await process_event(
+                session,
+                event_payload,
+                http_client=http_client,
+                precompiled=precompiled,
+            )
 
         status_code, body = await session_manager.dispatch(payload, _handler)
         latency_ms = round((time.perf_counter() - start) * 1000.0, 2)

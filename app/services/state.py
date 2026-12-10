@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 import hashlib
 import json
 from typing import Any, Literal
@@ -73,6 +74,22 @@ class SessionState:
     ruleset: Any | None = None
     accounts: dict[str, AccountState] = field(default_factory=dict)
     events: list[dict[str, Any]] = field(default_factory=list)
+    events_by_account: dict[str, list[tuple[datetime, dict[str, Any]]]] = field(
+        default_factory=dict
+    )
+    events_by_customer: dict[str, list[tuple[datetime, dict[str, Any]]]] = field(
+        default_factory=dict
+    )
+    events_by_card: dict[str, list[tuple[datetime, dict[str, Any]]]] = field(
+        default_factory=dict
+    )
+    events_by_device: dict[str, list[tuple[datetime, dict[str, Any]]]] = field(
+        default_factory=dict
+    )
+    events_by_payee: dict[str, list[tuple[datetime, dict[str, Any]]]] = field(
+        default_factory=dict
+    )
+    last_beneficiary_add: dict[tuple[str, str], datetime] = field(default_factory=dict)
     holds: dict[int, HoldRecord] = field(default_factory=dict)
     holds_used_by_dhaka_hour: dict[tuple[int, int, int, int], int] = field(default_factory=dict)
     confirmed_fraud_payees: set[str] = field(default_factory=set)
@@ -121,6 +138,40 @@ class SessionState:
         self._gap_seq = None
         self._gap_started_at = None
         self.cond.notify_all()
+
+    def record_event(self, payload: dict[str, Any]) -> None:
+        """Append event to master history and per-key indexes in seq order."""
+        self.events.append(payload)
+        ts_dt = datetime.fromisoformat(payload["ts"])
+        entry = (ts_dt, payload)
+
+        acct_id = payload.get("account_id")
+        if isinstance(acct_id, str):
+            self.events_by_account.setdefault(acct_id, []).append(entry)
+
+        customer = payload.get("customer")
+        cust_id = customer.get("id") if isinstance(customer, dict) else None
+        if isinstance(cust_id, str):
+            self.events_by_customer.setdefault(cust_id, []).append(entry)
+
+        card_id = payload.get("card_id")
+        if isinstance(card_id, str):
+            self.events_by_card.setdefault(card_id, []).append(entry)
+
+        device_id = payload.get("device_id")
+        if isinstance(device_id, str):
+            self.events_by_device.setdefault(device_id, []).append(entry)
+
+        cp = payload.get("counterparty")
+        payee_id = cp.get("account_id") if isinstance(cp, dict) else None
+        if isinstance(payee_id, str):
+            self.events_by_payee.setdefault(payee_id, []).append(entry)
+
+        if payload.get("type") == "BENEFICIARY_ADD" and isinstance(cust_id, str):
+            ben = payload.get("beneficiary")
+            ben_acct = ben.get("account_id") if isinstance(ben, dict) else None
+            if isinstance(ben_acct, str):
+                self.last_beneficiary_add[(cust_id, ben_acct)] = ts_dt
 
 
 EventHandler = Callable[[SessionState, dict[str, Any]], Awaitable[tuple[int, dict[str, Any], bool]]]

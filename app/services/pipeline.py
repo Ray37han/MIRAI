@@ -1,6 +1,5 @@
 from datetime import datetime
 from typing import Any
-import unicodedata
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -11,11 +10,10 @@ from app.schemas.constants import (
     EventType,
     MONEY_IN_TYPES,
     MONEY_OUT_TYPES,
-    Operator,
     Rail,
     Verdict,
 )
-from app.services import compiler, features
+from app.services import compiler, evaluator, features
 from app.services.compiler import CompilationError, CompiledRule, CompiledRuleset
 from app.services.state import HoldRecord, SessionState
 
@@ -33,153 +31,6 @@ _DECISION_SEVERITY: dict[str, int] = {
     Decision.HOLD.value: 1,
     Decision.DECLINE.value: 2,
 }
-
-
-def _collect_facts_from_condition(cond: dict[str, Any], out: set[str]) -> None:
-    if "fact" in cond:
-        fact_name = cond["fact"]
-        if isinstance(fact_name, str) and not fact_name.startswith("event."):
-            out.add(fact_name)
-        return
-    if "all" in cond:
-        for child in cond["all"]:
-            _collect_facts_from_condition(child, out)
-        return
-    if "any" in cond:
-        for child in cond["any"]:
-            _collect_facts_from_condition(child, out)
-        return
-    if "not" in cond:
-        _collect_facts_from_condition(cond["not"], out)
-
-
-def _collect_referenced_facts(rules: list[CompiledRule]) -> set[str]:
-    referenced: set[str] = set()
-    for rule in rules:
-        _collect_facts_from_condition(rule.when, referenced)
-    return referenced
-
-
-def _resolve_event_fact(fact_name: str, payload: dict[str, Any]) -> Any:
-    path = fact_name[len("event.") :]
-    cur: Any = payload
-    for part in path.split("."):
-        if not isinstance(cur, dict) or part not in cur:
-            return None
-        cur = cur[part]
-    return cur
-
-
-def _is_strict_number(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool)
-
-
-def _strict_equal(a: Any, b: Any) -> bool:
-    if isinstance(a, bool) or isinstance(b, bool):
-        return isinstance(a, bool) and isinstance(b, bool) and a == b
-    if _is_strict_number(a) and _is_strict_number(b):
-        return a == b
-    return type(a) is type(b) and a == b
-
-
-def _normalize_nfc_lower(text: str) -> str:
-    return unicodedata.normalize("NFC", text).lower()
-
-
-def _eval_leaf(
-    fact_name: str,
-    op: str,
-    expected: Any,
-    payload: dict[str, Any],
-    facts: dict[str, Any],
-) -> bool:
-    actual = (
-        _resolve_event_fact(fact_name, payload)
-        if fact_name.startswith("event.")
-        else facts.get(fact_name)
-    )
-
-    if op == Operator.IS_MISSING.value:
-        return actual is None
-
-    if actual is None:
-        return False
-
-    if op == Operator.EQ.value:
-        if expected is None:
-            return False
-        if isinstance(actual, bool) != isinstance(expected, bool):
-            return False
-        if _is_strict_number(actual) != _is_strict_number(expected):
-            return False
-        if type(actual) is not type(expected) and not (
-            _is_strict_number(actual) and _is_strict_number(expected)
-        ):
-            return False
-        return _strict_equal(actual, expected)
-
-    if op == Operator.NEQ.value:
-        if expected is None:
-            return False
-        if isinstance(actual, bool) != isinstance(expected, bool):
-            return False
-        if _is_strict_number(actual) != _is_strict_number(expected):
-            return False
-        if type(actual) is not type(expected) and not (
-            _is_strict_number(actual) and _is_strict_number(expected)
-        ):
-            return False
-        return not _strict_equal(actual, expected)
-
-    if op in (Operator.GT.value, Operator.GTE.value, Operator.LT.value, Operator.LTE.value):
-        if not _is_strict_number(actual) or not _is_strict_number(expected):
-            return False
-        if op == Operator.GT.value:
-            return actual > expected
-        if op == Operator.GTE.value:
-            return actual >= expected
-        if op == Operator.LT.value:
-            return actual < expected
-        return actual <= expected
-
-    if op == Operator.IN.value:
-        if not isinstance(expected, list):
-            return False
-        return any(_strict_equal(actual, item) for item in expected)
-
-    if op == Operator.NOT_IN.value:
-        if not isinstance(expected, list):
-            return False
-        return not any(_strict_equal(actual, item) for item in expected)
-
-    if op == Operator.CONTAINS_ANY.value:
-        if not isinstance(actual, str) or not isinstance(expected, list):
-            return False
-        if not expected:
-            return False
-        norm_actual = _normalize_nfc_lower(actual)
-        for item in expected:
-            if isinstance(item, str) and _normalize_nfc_lower(item) in norm_actual:
-                return True
-        return False
-
-    return False
-
-
-def _eval_condition(
-    cond: dict[str, Any],
-    payload: dict[str, Any],
-    facts: dict[str, Any],
-) -> bool:
-    if "fact" in cond:
-        return _eval_leaf(cond["fact"], cond["op"], cond.get("value"), payload, facts)
-    if "all" in cond:
-        return all(_eval_condition(c, payload, facts) for c in cond["all"])
-    if "any" in cond:
-        return any(_eval_condition(c, payload, facts) for c in cond["any"])
-    if "not" in cond:
-        return not _eval_condition(cond["not"], payload, facts)
-    return False
 
 
 def _update_customer_profiles(session: SessionState, payload: dict[str, Any]) -> None:
@@ -225,6 +76,7 @@ async def process_event(
     session: SessionState,
     payload: dict[str, Any],
     http_client: httpx.AsyncClient | None = None,
+    precompiled: CompiledRuleset | CompilationError | None = None,
 ) -> tuple[int, dict[str, Any], bool]:
     """Execute one validated, in-order event against isolated session state."""
     event_type = EventType(payload["type"])
@@ -233,11 +85,17 @@ async def process_event(
     if event_type == EventType.SESSION_START:
         raw_rules = payload["config"]["rules"]
         try:
-            compiled = await compiler.compile_ruleset(raw_rules, http_client)
+            if isinstance(precompiled, CompilationError):
+                raise precompiled
+            compiled = (
+                precompiled
+                if isinstance(precompiled, CompiledRuleset)
+                else await compiler.compile_ruleset(raw_rules, http_client)
+            )
         except CompilationError:
             session.ruleset = None
             session.default_decision = dict(raw_rules["default"])
-            session.events.append(payload)
+            session.record_event(payload)
             return 422, {"error": ErrorCode.COMPILATION_FAILED.value}, True
 
         session.ruleset = compiled
@@ -245,15 +103,21 @@ async def process_event(
             "decision": compiled.default_decision,
             "reason": compiled.default_reason,
         }
-        session.events.append(payload)
+        session.record_event(payload)
         return 200, dict(_ACK_BODY), True
 
     if event_type == EventType.RULES_UPDATE:
         raw_rules = payload["rules"]
         try:
-            compiled = await compiler.compile_ruleset(raw_rules, http_client)
+            if isinstance(precompiled, CompilationError):
+                raise precompiled
+            compiled = (
+                precompiled
+                if isinstance(precompiled, CompiledRuleset)
+                else await compiler.compile_ruleset(raw_rules, http_client)
+            )
         except CompilationError:
-            session.events.append(payload)
+            session.record_event(payload)
             return 422, {"error": ErrorCode.COMPILATION_FAILED.value}, True
 
         session.ruleset = compiled
@@ -261,19 +125,19 @@ async def process_event(
             "decision": compiled.default_decision,
             "reason": compiled.default_reason,
         }
-        session.events.append(payload)
+        session.record_event(payload)
         return 200, dict(_ACK_BODY), True
 
     if event_type == EventType.ANALYST_VERDICT:
         _apply_analyst_verdict(session, payload)
-        session.events.append(payload)
+        session.record_event(payload)
         return 200, dict(_ACK_BODY), True
 
     if event_type in MONEY_IN_TYPES:
         account = session.accounts[payload["account_id"]]
         amount: int = payload["amount"]
         account.balance += amount
-        session.events.append(payload)
+        session.record_event(payload)
         return (
             200,
             {
@@ -294,7 +158,7 @@ async def process_event(
 
         # Step 1: Frozen account
         if account.frozen:
-            session.events.append(payload)
+            session.record_event(payload)
             return (
                 200,
                 {
@@ -311,7 +175,7 @@ async def process_event(
 
         # Step 2: Insufficient funds
         if account.balance < amount:
-            session.events.append(payload)
+            session.record_event(payload)
             return (
                 200,
                 {
@@ -334,7 +198,7 @@ async def process_event(
                 key=lambda r: (r.priority, r.id),
             )
 
-        referenced_facts = _collect_referenced_facts(enabled_rules)
+        referenced_facts = features.collect_required_facts(enabled_rules)
         facts = features.extract_facts(session, payload, referenced_facts)
 
         matched_rules: list[str] = []
@@ -343,7 +207,7 @@ async def process_event(
         freeze_triggered = False
 
         for rule in enabled_rules:
-            if _eval_condition(rule.when, payload, facts):
+            if evaluator.evaluate_condition(rule.when, payload, facts):
                 matched_rules.append(rule.id)
                 matched_decisions.append(rule.decision)
                 if rule.reason != "NONE" and rule.reason not in matched_reasons:
@@ -406,7 +270,7 @@ async def process_event(
             )
 
         # Step 7: Append event & return
-        session.events.append(payload)
+        session.record_event(payload)
         if matched_rules:
             explanation = (
                 f"{decision} by {', '.join(matched_rules)} ({', '.join(reason_codes)})."
@@ -429,5 +293,5 @@ async def process_event(
         )
 
     # Remaining non-money events (LOGIN, SIM_SWAP, DEVICE_CHANGE, PASSWORD_RESET, BENEFICIARY_ADD, SESSION_END)
-    session.events.append(payload)
+    session.record_event(payload)
     return 200, dict(_ACK_BODY), True
