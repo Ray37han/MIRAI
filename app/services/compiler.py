@@ -174,6 +174,10 @@ _VALID_FEATURES: frozenset[str] = frozenset({
 })
 
 _VALID_FACTS: frozenset[str] = _VALID_EVENT_FIELDS | _VALID_BUILTIN_FACTS | _VALID_FEATURES
+_BARE_REAL_FACT_NAMES: frozenset[str] = (
+    frozenset(f[len("event.") :] for f in _VALID_EVENT_FIELDS)
+    | frozenset(f[len("f.") :] for f in _VALID_FEATURES)
+)
 _UNKNOWN_FACT_RE = re.compile(r"^unknown\.[a-zA-Z0-9_.-]+$")
 
 _DIRECT_FACT_PHRASES: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -237,6 +241,18 @@ _DIRECT_FACT_PHRASES: tuple[tuple[re.Pattern[str], str], ...] = (
 
 class CompilationError(Exception):
     """Raised when a ruleset or rule cannot be compiled into executable rules."""
+
+
+class UnknownFactCompilationError(CompilationError):
+    """Raised when an LLM emits an out-of-table fact that can safely coerce to unknown.*."""
+
+    def __init__(
+        self,
+        message: str,
+        normalized_payload: tuple[dict[str, Any], str, str, bool, bool],
+    ) -> None:
+        super().__init__(message)
+        self.normalized_payload = normalized_payload
 
 
 CompilationFailedError = CompilationError
@@ -343,6 +359,44 @@ def _normalize_ast_facts(cond: Any) -> Any:
 
 def _is_valid_fact_name(fact: str) -> bool:
     return fact in _VALID_FACTS or bool(_UNKNOWN_FACT_RE.match(fact))
+
+
+def _coerce_unknown_facts_in_ast(cond: Any) -> Any | None:
+    """Rewrite non-table facts (except bare prefix-stripped real facts) to unknown.<name>."""
+    if not isinstance(cond, dict):
+        return None
+    if "fact" in cond:
+        fact = cond.get("fact")
+        if not isinstance(fact, str) or not fact:
+            return None
+        if _is_valid_fact_name(fact):
+            return cond
+        if fact in _BARE_REAL_FACT_NAMES:
+            return None
+        slug = re.sub(r"[^a-z0-9_]+", "_", fact.lower()).strip("_") or "fact"
+        return {**cond, "fact": f"unknown.{slug}"}
+    if "all" in cond and isinstance(cond["all"], list):
+        children = []
+        for child in cond["all"]:
+            coerced = _coerce_unknown_facts_in_ast(child)
+            if coerced is None:
+                return None
+            children.append(coerced)
+        return {"all": children}
+    if "any" in cond and isinstance(cond["any"], list):
+        children = []
+        for child in cond["any"]:
+            coerced = _coerce_unknown_facts_in_ast(child)
+            if coerced is None:
+                return None
+            children.append(coerced)
+        return {"any": children}
+    if "not" in cond:
+        coerced = _coerce_unknown_facts_in_ast(cond["not"])
+        if coerced is None:
+            return None
+        return {"not": coerced}
+    return None
 
 
 def validate_condition_ast(cond: Any, depth: int = 0, *, strict_facts: bool = False) -> None:
@@ -1400,14 +1454,32 @@ def _parse_llm_json(raw_content: str) -> tuple[dict[str, Any], str, str, bool, b
     if not isinstance(then, dict):
         raise CompilationError("LLM 'then' must be an object")
     normalized_when = _normalize_ast_facts(data["when"])
-    return validate_compiled_payload(
-        when=normalized_when,
-        decision=then.get("decision"),
-        reason=then.get("reason"),
-        freeze=then.get("freeze", False) if "freeze" in then else False,
-        stop=data["stop"],
-        strict_facts=True,
-    )
+    decision = then.get("decision")
+    reason = then.get("reason")
+    freeze = then.get("freeze", False) if "freeze" in then else False
+    stop = data["stop"]
+    try:
+        return validate_compiled_payload(
+            when=normalized_when,
+            decision=decision,
+            reason=reason,
+            freeze=freeze,
+            stop=stop,
+            strict_facts=True,
+        )
+    except CompilationError as strict_exc:
+        coerced_when = _coerce_unknown_facts_in_ast(normalized_when)
+        if coerced_when is not None and coerced_when != normalized_when:
+            fallback_payload = validate_compiled_payload(
+                when=coerced_when,
+                decision=decision,
+                reason=reason,
+                freeze=freeze,
+                stop=stop,
+                strict_facts=True,
+            )
+            raise UnknownFactCompilationError(str(strict_exc), fallback_payload) from strict_exc
+        raise
 
 
 async def _call_groq(
@@ -1474,6 +1546,7 @@ async def _call_gemini(
     *,
     deadline: float | None = None,
 ) -> tuple[dict[str, Any], str, str, bool, bool]:
+    unknown_fallback: tuple[dict[str, Any], str, str, bool, bool] | None = None
     try:
         return await _call_gemini_model(
             text,
@@ -1482,12 +1555,17 @@ async def _call_gemini(
             thinking_level="LOW",
             timeout=timeout,
         )
+    except UnknownFactCompilationError as primary_unk:
+        unknown_fallback = primary_unk.normalized_payload
+        logger.warning(f"Gemini primary emitted unknown fact, retrying gemini-3.5-flash-lite: {primary_unk}")
     except Exception as primary_exc:
         logger.warning(f"Gemini primary (gemini-4-hydrogen) failed, retrying gemini-3.5-flash-lite: {primary_exc}")
-        fb_timeout = timeout
-        if deadline is not None:
-            rem = max(0.01, deadline - asyncio.get_running_loop().time())
-            fb_timeout = min(settings.llm_timeout_seconds, rem)
+
+    fb_timeout = timeout
+    if deadline is not None:
+        rem = max(0.01, deadline - asyncio.get_running_loop().time())
+        fb_timeout = min(settings.llm_timeout_seconds, rem)
+    try:
         return await _call_gemini_model(
             text,
             client,
@@ -1495,6 +1573,17 @@ async def _call_gemini(
             thinking_level="MINIMAL",
             timeout=fb_timeout,
         )
+    except UnknownFactCompilationError as fb_unk:
+        if unknown_fallback is None:
+            unknown_fallback = fb_unk.normalized_payload
+        raise UnknownFactCompilationError(str(fb_unk), unknown_fallback) from fb_unk
+    except Exception:
+        if unknown_fallback is not None:
+            raise UnknownFactCompilationError(
+                "Gemini primary unknown fact fallback after secondary error",
+                unknown_fallback,
+            )
+        raise
 
 
 async def _llm_compile_rule(
@@ -1504,12 +1593,17 @@ async def _llm_compile_rule(
     total_budget = min(6.5, settings.llm_timeout_seconds * 3.0 + 0.05)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + total_budget
+    unknown_fallback: tuple[dict[str, Any], str, str, bool, bool] | None = None
 
     async def _attempt() -> tuple[dict[str, Any], str, str, bool, bool]:
+        nonlocal unknown_fallback
         rem = max(0.01, deadline - loop.time())
         groq_timeout = min(settings.llm_timeout_seconds, 2.5, rem)
         try:
             return await _call_groq(text, http_client, timeout=groq_timeout)
+        except UnknownFactCompilationError as groq_unk:
+            unknown_fallback = groq_unk.normalized_payload
+            logger.warning(f"Groq emitted unknown fact, checking Gemini for strict match: {groq_unk}")
         except Exception as groq_exc:
             logger.warning(f"Groq rule compilation failed, trying Gemini: {groq_exc}")
         rem = max(0.01, deadline - loop.time())
@@ -1521,13 +1615,21 @@ async def _llm_compile_rule(
                 timeout=gem_primary_timeout,
                 deadline=deadline,
             )
+        except UnknownFactCompilationError as gem_unk:
+            if unknown_fallback is None:
+                unknown_fallback = gem_unk.normalized_payload
+            return unknown_fallback
         except Exception as gem_exc:
+            if unknown_fallback is not None:
+                return unknown_fallback
             logger.warning(f"Gemini rule compilation failed: {gem_exc}")
             raise CompilationError("Both Groq and Gemini compilation failed") from gem_exc
 
     try:
         return await asyncio.wait_for(_attempt(), timeout=total_budget)
     except TimeoutError as exc:
+        if unknown_fallback is not None:
+            return unknown_fallback
         raise CompilationError("LLM rule compilation exceeded time budget") from exc
 
 

@@ -409,3 +409,82 @@ def test_unknown_dotted_fact_names_accepted() -> None:
     )
     assert when == {"fact": "unknown.customer.credit_bureau_risk_score", "op": "gt", "value": 80}
     assert (dec, reason, freeze, stop) == ("DECLINE", "MULE_ACTIVITY", False, True)
+
+
+@pytest.mark.asyncio
+async def test_unmapped_event_fact_coerced_to_unknown_after_gemini_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If all LLM tiers emit an out-of-table concept like event.customer.credit_bureau_risk_score,
+    compile cleanly to unknown.* (Rule Language §1.6 item 5) instead of 422, while bare
+    prefix-stripped real facts (like customer.segment) still fail."""
+    monkeypatch.setattr(settings, "groq_api_key", "gsk_test")
+    monkeypatch.setattr(settings, "gemini_api_key", "gem_test")
+
+    def handler_unknown(request: httpx.Request) -> httpx.Response:
+        payload = {
+            "when": {"fact": "event.customer.credit_bureau_risk_score", "op": "gt", "value": 80},
+            "then": {"decision": "DECLINE", "reason": "MULE_ACTIVITY", "freeze": False},
+            "stop": True,
+        }
+        if request.url.host == "api.groq.com":
+            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(payload)}}]})
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler_unknown)) as mock_http:
+        compiled = await compile_ruleset(
+            {
+                "version": "R-UNK-COERCE",
+                "default": {"decision": "APPROVE", "reason": "NONE"},
+                "rules": [
+                    {
+                        "id": "R-CREDIT",
+                        "priority": 10,
+                        "enabled": True,
+                        "text": "If the customer's credit bureau risk score is more than 80, then decline it as mule activity, and don't check any further rules.",
+                    }
+                ],
+            },
+            http_client=mock_http,
+        )
+    assert compiled.rules[0].when == {
+        "fact": "unknown.event_customer_credit_bureau_risk_score",
+        "op": "gt",
+        "value": 80,
+    }
+
+    # Bare prefix-stripped real fact (customer.segment) on all tiers must STILL raise CompilationError
+    def handler_bare(request: httpx.Request) -> httpx.Response:
+        payload = {
+            "when": {"fact": "customer.segment", "op": "eq", "value": "ELDERLY"},
+            "then": {"decision": "HOLD", "reason": "MULE_ACTIVITY", "freeze": False},
+            "stop": True,
+        }
+        if request.url.host == "api.groq.com":
+            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(payload)}}]})
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]},
+        )
+
+    clear_compiler_cache()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler_bare)) as mock_http:
+        with pytest.raises(compiler.CompilationError):
+            await compile_ruleset(
+                {
+                    "version": "R-BARE",
+                    "default": {"decision": "APPROVE", "reason": "NONE"},
+                    "rules": [
+                        {
+                            "id": "R-BARE",
+                            "priority": 10,
+                            "enabled": True,
+                            "text": "Unusual rule referencing elderly segment.",
+                        }
+                    ],
+                },
+                http_client=mock_http,
+            )
