@@ -4,8 +4,9 @@ import time
 from typing import Any
 
 import httpx
+import orjson
 from fastapi import FastAPI, Request
-from fastapi.responses import ORJSONResponse
+from fastapi.responses import JSONResponse
 
 from app.core.config import settings
 from app.core.logging import configure_logging
@@ -41,9 +42,16 @@ async def lifespan(app: FastAPI):
         logger.info("Night Watch service stopped")
 
 
+class FastORJSONResponse(JSONResponse):
+    """JSON response serialized via orjson without FastAPI deprecation warning."""
+
+    def render(self, content: Any) -> bytes:
+        return orjson.dumps(content)
+
+
 app = FastAPI(
     title="Night Watch",
-    default_response_class=ORJSONResponse,
+    default_response_class=FastORJSONResponse,
     lifespan=lifespan,
 )
 app.state.session_manager = SessionManager()
@@ -55,8 +63,16 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.post("/decide")
-async def decide(request: Request) -> ORJSONResponse:
+@app.post(
+    "/decide",
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {"application/json": {"schema": {"type": "object"}}},
+        }
+    },
+)
+async def decide(request: Request) -> FastORJSONResponse:
     """Process one Night Watch event with manual 400 validation and OOO dispatch."""
     start = time.perf_counter()
     session_id: str | None = None
@@ -114,7 +130,7 @@ async def decide(request: Request) -> ORJSONResponse:
             "Event processed",
             extra={"session_id": session_id, "seq": seq, "latency_ms": latency_ms},
         )
-        return ORJSONResponse(status_code=status_code, content=body)
+        return FastORJSONResponse(status_code=status_code, content=body)
 
     except ValidationError as exc:
         latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
@@ -122,7 +138,7 @@ async def decide(request: Request) -> ORJSONResponse:
             f"Validation error: {exc.error_code.value}",
             extra={"session_id": session_id, "seq": seq, "latency_ms": latency_ms},
         )
-        return ORJSONResponse(
+        return FastORJSONResponse(
             status_code=exc.status_code,
             content={"error": exc.error_code.value},
         )

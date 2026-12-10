@@ -46,6 +46,7 @@ def _assert_delivery_match(resp: httpx.Response, expected: dict[str, Any]) -> No
         assert len(actual["explanation"]) > 0
 
 
+@pytest.mark.skipif(not NIGHT0_PATH.exists(), reason="Night 0 fixture not in repo")
 @pytest.mark.asyncio
 async def test_night_0_exact_match_replay(monkeypatch: pytest.MonkeyPatch) -> None:
     # Night 0 must compile deterministically via Layer 1 without LLM fallback

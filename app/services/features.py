@@ -1,7 +1,6 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-import math
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
@@ -10,6 +9,7 @@ from app.services.compiler import CompiledRule, CompiledRuleset
 from app.services.state import SessionState
 
 DHAKA_TZ = ZoneInfo("Asia/Dhaka")
+_ONE_MINUTE = timedelta(minutes=1)
 
 _OUTGOING_TYPES: frozenset[str] = frozenset({
     EventType.TRANSFER.value,
@@ -526,7 +526,7 @@ def _compute_feature(
     if spec.agg == "mins_since":
         for past_ts, past_event in reversed(history):
             if _matches(past_event):
-                return math.floor((ts_dt - past_ts).total_seconds() / 60)
+                return (ts_dt - past_ts) // _ONE_MINUTE
         return None
 
     if spec.agg == "last_field":
@@ -620,7 +620,7 @@ def _compute_builtin(
         if not is_money_out:
             return None
         avg = max(1, payload["customer"]["avg_monthly_out"])
-        return math.floor((payload["amount"] * 100) / avg)
+        return (payload["amount"] * 100) // avg
 
     is_transfer = event_type == EventType.TRANSFER.value
     if not is_transfer:
@@ -651,7 +651,7 @@ def _compute_builtin(
         last_add = session.last_beneficiary_add.get((cust_id, payee_id))
         if last_add is None:
             return None
-        return math.floor((ts_dt - last_add).total_seconds() / 60)
+        return (ts_dt - last_add) // _ONE_MINUTE
 
     return None
 
