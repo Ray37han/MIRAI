@@ -297,10 +297,11 @@ def test_parse_llm_json_handles_prose_wrapped_and_fenced_json() -> None:
 async def test_system_prompt_completeness_gemini_fallback_and_openapi(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Verify every keyword in the official table + EXC/INC appears in _SYSTEM_PROMPT
+    # Verify every keyword in the official table + EXC/INC + elderly segment disambiguation appears in _SYSTEM_PROMPT
     for kw in _VALID_EVENT_FIELDS | _VALID_BUILTIN_FACTS | _VALID_FEATURES:
         assert kw in _SYSTEM_PROMPT
     assert "EXC" in _SYSTEM_PROMPT and "INC" in _SYSTEM_PROMPT
+    assert 'NEVER map "elderly" to age_band' in _SYSTEM_PROMPT
 
     # Verify Swagger OpenAPI requestBody schema on POST /decide
     openapi = app.openapi()

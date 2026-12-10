@@ -1342,13 +1342,17 @@ Allowed operators (ONLY these 10):
 - is_missing: true if missing or null (set "value": true)
 Allowed reasons:
 ACCOUNT_TAKEOVER, MULE_ACTIVITY, SOCIAL_ENGINEERING_SCAM, CARD_TESTING, DORMANT_REACTIVATION, NONE
-Enums:
+Enums (plain-word §1.7 mappings — follow strictly):
 - event.type: LOGIN, DEVICE_CHANGE, SIM_SWAP, PASSWORD_RESET, BENEFICIARY_ADD, TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY, SALARY_CREDIT, REMITTANCE_IN, ANALYST_VERDICT
 - event.rail: NPSB, BEFTN, RTGS, INTERNAL
-- event.entry_mode: ONLINE, POS
+- event.entry_mode: ONLINE ("online"), POS ("point of sale"/"POS")
 - event.verdict: FRAUD, LEGIT
-- event.customer.segment: STUDENT, SALARIED, BUSINESS, ELDERLY, EXPAT_FAMILY, GENERAL
-- event.customer.age_band: 18-25, 26-35, 36-45, 46-59, 60+
+- event.customer.segment: STUDENT ("student"), SALARIED ("salaried"), BUSINESS ("business"), ELDERLY ("elderly"/"elderly customer" — NEVER map "elderly" to age_band), EXPAT_FAMILY ("expat family"), GENERAL ("general")
+- event.customer.age_band: 18-25 ("aged 18 to 25"), 26-35 ("aged 26 to 35"), 36-45 ("aged 36 to 45"), 46-59 ("aged 46 to 59"), 60+ ("aged 60 or more")
+Grouping rules:
+- "it is not the case that A, and B" -> {"all": [{"not": A}, B]} (only negate whole group if explicitly "it is not the case that both A and B" / "all of these")
+- "either A or B, and C" -> {"all": [{"any": [A, B]}, C]}
+- "both A and B, or C" -> {"any": [{"all": [A, B]}, C]}
 
 KEYWORD TABLE:
 1) Current event fields (event.*):
