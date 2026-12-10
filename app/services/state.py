@@ -157,7 +157,7 @@ class SessionManager:
             hold_capacity_per_hour=config["hold_capacity_per_hour"],
             gap_timeout_ms=config.get("gap_timeout_ms", settings.gap_timeout_ms),
             default_decision=dict(rules_cfg["default"]),
-            ruleset=rules_cfg,
+            ruleset=None,
             accounts=accounts,
         )
         self._sessions[session_id] = session

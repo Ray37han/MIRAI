@@ -9,7 +9,8 @@ from fastapi.responses import ORJSONResponse
 
 from app.core.config import settings
 from app.core.logging import configure_logging
-from app.schemas.constants import Decision, EventType, MONEY_IN_TYPES, Rail
+from app.schemas.constants import EventType
+from app.services.pipeline import process_event
 from app.services.state import SessionManager, SessionState
 from app.services.validation import (
     ValidationError,
@@ -20,115 +21,6 @@ from app.services.validation import (
 
 configure_logging(settings.log_level)
 logger = logging.getLogger("night_watch")
-
-_ACK_BODY: dict[str, Any] = {
-    "decision": Decision.ACK.value,
-    "reason_codes": ["NONE"],
-    "matched_rules": [],
-    "actions": [],
-}
-
-
-async def _handle_event(
-    session: SessionState,
-    payload: dict[str, Any],
-) -> tuple[int, dict[str, Any], bool]:
-    """Execute a validated, in-order event against isolated session state."""
-    event_type = EventType(payload["type"])
-
-    customer = payload.get("customer")
-    if isinstance(customer, dict):
-        cust_id = customer.get("id")
-        for acct in session.accounts.values():
-            if acct.customer_id == cust_id:
-                acct.update_profile_from_customer(customer)
-
-    session.events.append(payload)
-
-    if event_type == EventType.RULES_UPDATE:
-        rules_cfg = payload["rules"]
-        session.ruleset = rules_cfg
-        session.default_decision = dict(rules_cfg["default"])
-        return 200, dict(_ACK_BODY), True
-
-    if event_type in MONEY_IN_TYPES:
-        account = session.accounts[payload["account_id"]]
-        account.balance += payload["amount"]
-        return (
-            200,
-            {
-                "decision": Decision.APPROVE.value,
-                "reason_codes": ["NONE"],
-                "matched_rules": [],
-                "actions": [],
-                "balance_after": account.balance,
-                "explanation": "Money credited.",
-            },
-            True,
-        )
-
-    if event_type in {
-        EventType.TRANSFER,
-        EventType.MFS_CASHOUT,
-        EventType.CARD_TXN,
-        EventType.BILL_PAY,
-    }:
-        account = session.accounts[payload["account_id"]]
-        amount: int = payload["amount"]
-
-        if account.frozen:
-            return (
-                200,
-                {
-                    "decision": Decision.DECLINE.value,
-                    "reason_codes": ["ACCOUNT_FROZEN"],
-                    "matched_rules": [],
-                    "actions": [],
-                    "balance_after": account.balance,
-                    "explanation": "Account is frozen.",
-                },
-                True,
-            )
-
-        if account.balance < amount:
-            return (
-                200,
-                {
-                    "decision": Decision.DECLINE.value,
-                    "reason_codes": ["INSUFFICIENT_FUNDS"],
-                    "matched_rules": [],
-                    "actions": [],
-                    "balance_after": account.balance,
-                    "explanation": "Insufficient available balance.",
-                },
-                True,
-            )
-
-        default_dec = session.default_decision["decision"]
-        default_reason = session.default_decision["reason"]
-        if default_dec == Decision.APPROVE.value:
-            account.balance -= amount
-            if event_type == EventType.TRANSFER and payload["rail"] == Rail.INTERNAL.value:
-                receiver = session.accounts[payload["counterparty"]["account_id"]]
-                receiver.balance += amount
-        elif default_dec == Decision.HOLD.value:
-            account.balance -= amount
-
-        return (
-            200,
-            {
-                "decision": default_dec,
-                "reason_codes": [default_reason],
-                "matched_rules": [],
-                "actions": [],
-                "balance_after": account.balance,
-                "facts": {},
-                "explanation": f"{default_dec} by default rule ({default_reason}).",
-            },
-            True,
-        )
-
-    return 200, dict(_ACK_BODY), True
 
 
 @asynccontextmanager
@@ -185,7 +77,15 @@ async def decide(request: Request) -> ORJSONResponse:
         if event_type == EventType.SESSION_START:
             session_manager.get_or_create_session(payload)
 
-        status_code, body = await session_manager.dispatch(payload, _handle_event)
+        http_client: httpx.AsyncClient | None = getattr(request.app.state, "http_client", None)
+
+        async def _handler(
+            session: SessionState,
+            event_payload: dict[str, Any],
+        ) -> tuple[int, dict[str, Any], bool]:
+            return await process_event(session, event_payload, http_client=http_client)
+
+        status_code, body = await session_manager.dispatch(payload, _handler)
         latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
         logger.info(
             "Event processed",
