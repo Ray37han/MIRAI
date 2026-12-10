@@ -1,7 +1,7 @@
 [project]
-name = "night-watch"
+name = "mirai"
 version = "0.1.0"
-description = "Night Watch real-time fraud rule engine"
+description = "MIRAI — Night Watch real-time fraud rule engine"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi[standard-no-fastapi-cloud-cli]",
